@@ -39,6 +39,7 @@ from sklearn.datasets import load_wine
 from sklearn.metrics import (silhouette_score, calinski_harabasz_score, davies_bouldin_score,
                              adjusted_rand_score, adjusted_mutual_info_score, mutual_info_score,
                              homogeneity_score, completeness_score, v_measure_score)
+from sklearn.metrics.pairwise import rbf_kernel
 
 import warnings
 from sklearn.datasets import load_diabetes
@@ -77,6 +78,7 @@ MAX_QUBITS = 10 # 1 qubit per feature; with more features a linear PCA goes firs
 QK_REPS = 2 # repetitions of the ZZ feature map
 QK_ENTANGLEMENT = "linear" # entanglement of the ZZ feature map
 QK_BANDWIDTHS = [1.0, 0.5, 0.25, 0.1, 0.05, 0.025]  # candidate fractions of [0, pi] used to scale the features
+KPCA_GAMMA_FACTORS = [0.25, 0.5, 1, 2, 4, 8]  # candidate multiples of the default gamma of the classical KernelPCA
 
 #Clustering configurations
 CLUSTERING_OBJECTIVE = "silhouette"
@@ -116,7 +118,6 @@ def quantum_kernel_pca(circuit, X_train, X_test, n_components):
 
 def reduce_all(X_train, y_train, X_test, y_test):
 
-    # Number of dimensions we want after the reduction
     n_components = N_COMPONENTS
 
     # PCA (linear). It's fit only on train
@@ -124,10 +125,20 @@ def reduce_all(X_train, y_train, X_test, y_test):
     X_train_linear_pca = pca.fit_transform(X_train)
     X_test_linear_pca = pca.transform(X_test)
 
-    # KernelPCA (classical, rbf kernel). It's fit only on train
-    kpca = KernelPCA(n_components=n_components, kernel="rbf")
+    # KernelPCA (classical, rbf kernel). It's fit only on train. Its gamma is chosen with the same criterion
+    # as the bandwidth of the quantum kernel (the largest variance of the kernel values outside the diagonal),
+    # so the classical and the quantum kernels are compared under the same conditions
+    gamma_base = 1.0 / (X_train.shape[1] * X_train.var())
+    best_gamma, best_spread = None, -1.0
+    for factor in KPCA_GAMMA_FACTORS:
+        K = rbf_kernel(X_train, gamma=factor * gamma_base)
+        spread = K[~np.eye(len(K), dtype=bool)].var()
+        if spread > best_spread:
+            best_gamma, best_spread = factor * gamma_base, spread
+    kpca = KernelPCA(n_components=n_components, kernel="rbf", gamma=best_gamma)
     X_train_pca = kpca.fit_transform(X_train)
     X_test_pca = kpca.transform(X_test)
+    print(f"KernelPCA: gamma = {best_gamma:.4g}")
 
     # UMAP, the random_state hyperparameter makes the result reproducible between runs
     reducer = umap.UMAP(n_components=n_components, random_state=42)
@@ -156,7 +167,6 @@ def reduce_all(X_train, y_train, X_test, y_test):
     print(f"Quantum kernel PCA: {n_qubits} qubits, {X_train.shape[1]} features -> {n_components} components "
           f"(bandwidth: angle={bw_angle}, ZZ={bw_zz})")
 
-    # Return every reduced dataset, named with it's reduction method
     return {
         "PCA": (X_train_linear_pca, y_train, X_test_linear_pca, y_test),
         "KernelPCA": (X_train_pca, y_train, X_test_pca, y_test),
@@ -299,7 +309,6 @@ def plot_best_tree(title, clf, folder="results"):
     plt.close(fig)
 
 
-#Function that saves a list of results as a CSV file (one row per configuration), in the "results" folder
 def save_csv(rows, columns, filename, folder="results"):
     os.makedirs(folder, exist_ok=True)
     with open(os.path.join(folder, filename), "w", newline="", encoding="utf-8") as f:
@@ -315,7 +324,6 @@ def suggest_max_depth(trial, low=2, high=20):
     return None
 
 
-#Function that saves the Optuna visualizations of a study as HTML files 
 def save_optuna_plots(study, name, folder="results"):
     try:
         import optuna.visualization as vis
@@ -352,7 +360,6 @@ def run_optuna_search(model_name, space, evaluate_trial, direction, n_trials, st
     return results
 
 
-#Function that applies classification
 def classification(X_train, y_train, X_test, y_test, title="dataset"):
     # Stratified cross-validation (recommended 10-fold). If a class has less than 10 examples,
     # the number of folds is reduced to that number so every fold has every class
@@ -438,11 +445,9 @@ def classification(X_train, y_train, X_test, y_test, title="dataset"):
 
     # Optuna optimizes the mean accuracy of the cross validation, using only the train set
     def evaluate_trial(clf, hyperparameters):
-        # Accuracy of every fold, using only the train set
         accs = cross_val_score(clf, X_train, y_train, cv=kf)
         cv_acc = sum(accs) / len(accs)
 
-        # Train with the whole train set and evaluate on test
         start = time.perf_counter()
         clf = clf.fit(X_train, y_train)
         train_time = time.perf_counter() - start
@@ -460,7 +465,6 @@ def classification(X_train, y_train, X_test, y_test, title="dataset"):
                   "clf": clf, "y_proba": y_proba, "classes": clf.classes_}
         return float(cv_acc), result
 
-    # One Optuna study per model to maximize the cross validation accuracy
     results = []
     for name, space in spaces:
         results += run_optuna_search(name, space, evaluate_trial, direction="maximize",
@@ -481,11 +485,9 @@ def classification(X_train, y_train, X_test, y_test, title="dataset"):
         if r["model"] not in best or r["cv_accuracy"] > best[r["model"]]["cv_accuracy"]:
             best[r["model"]] = r
 
-    # Probability calibration of the best configuration of each model
     for r in best.values():
         r["calibration"] = calibration(r["clf"], X_train, y_train, X_test, y_test)
 
-    # Curves (ROC and Precision-Recall) and the best tree, saved as images in the "results" folder
     plot_curves(title, list(best.values()), y_test)
     plot_best_tree(title, best["CART"]["clf"])
 
@@ -493,6 +495,7 @@ def classification(X_train, y_train, X_test, y_test, title="dataset"):
 
 
 def data_class(df):
+    print("\n" + "=" * 40 + " CLASSIFICATION " + "=" * 40)
     # For every dataset the classification target feature will be index = 0
     y = df[:, 0]
     X = df[:, 1:].astype(float)
@@ -503,6 +506,11 @@ def data_class(df):
     X_train, X_test, y_train, y_test = train_test_split(
         X, y, test_size=0.2, random_state=42, stratify=y if counts.min() >= 2 else None
     )
+
+    # Every reduction method depends on the scale of the features, so they are standardized before the
+    # reduction (mean 0 and standard deviation 1). The scaler is fit only on train
+    scaler = StandardScaler().fit(X_train)
+    X_train, X_test = scaler.transform(X_train), scaler.transform(X_test)
 
     reduced = reduce_all(X_train, y_train, X_test, y_test)
 
@@ -532,7 +540,6 @@ def data_class(df):
                     for r in results]
         print_table(cal_rows, ["model", "brier_uncalibrated", "brier_sigmoid", "brier_isotonic", "train_time_s"])
 
-        # Hyperparameters (found by Optuna) and confusion matrix of every model
         print("\nBest hyperparameters (Optuna) and confusion matrix:")
         for r in results:
             print(f"   {r['model']}: {r['hyperparameters']}  confusion_matrix={r['test_metrics']['confusion_matrix']}")
@@ -607,7 +614,6 @@ def statistical_tests(groups, alpha=0.05):
     return result
 
 
-#Function that applies regression
 def regression(X_train, y_train, X_test, y_test, title="dataset"):
     y_train = np.asarray(y_train, dtype=float)
     y_test = np.asarray(y_test, dtype=float)
@@ -626,8 +632,6 @@ def regression(X_train, y_train, X_test, y_test, title="dataset"):
         return TransformedTargetRegressor(regressor=make_pipeline(StandardScaler(), model),
                                           transformer=StandardScaler())
 
-    # Instead of a fixed grid Optuna decides which configuration to try next using the results of the previous trials
-
     # Ordinary Least Squares (OLS): no hyperparameters (a single trial is enough)
     def space_ols(trial):
         return LinearRegression(), {}
@@ -635,18 +639,18 @@ def regression(X_train, y_train, X_test, y_test, title="dataset"):
     # Ridge regression (L2 regularization). alpha = strength of the regularization
     def space_ridge(trial):
         alpha = trial.suggest_float("alpha", 1e-3, 1e3, log=True)
-        return Ridge(alpha=alpha), {"alpha (L2 regularization)": round(alpha, 5)}
+        return scaled(Ridge(alpha=alpha)), {"alpha (L2 regularization)": round(alpha, 5)}
 
     # Lasso regression (L1 regularization, sets some coefficients to zero)
     def space_lasso(trial):
         alpha = trial.suggest_float("alpha", 1e-4, 1e1, log=True)
-        return Lasso(alpha=alpha, max_iter=10000), {"alpha (L1 regularization)": round(alpha, 5)}
+        return scaled(Lasso(alpha=alpha, max_iter=10000)), {"alpha (L1 regularization)": round(alpha, 5)}
 
     # Elastic Net: mix of Ridge and Lasso. l1_ratio = proportion of L1
     def space_elastic_net(trial):
         alpha = trial.suggest_float("alpha", 1e-4, 1e1, log=True)
         l1_ratio = trial.suggest_float("l1_ratio", 0.05, 0.95)
-        return (ElasticNet(alpha=alpha, l1_ratio=l1_ratio, max_iter=10000),
+        return (scaled(ElasticNet(alpha=alpha, l1_ratio=l1_ratio, max_iter=10000)),
                 {"alpha": round(alpha, 5), "l1_ratio": round(l1_ratio, 3)})
 
     # Stochastic Gradient Descent (SGD) regression. l1_ratio only exists with the elasticnet penalty
@@ -716,7 +720,6 @@ def regression(X_train, y_train, X_test, y_test, title="dataset"):
         return model, {"max_depth (prepruning)": max_depth,
                        "min_samples_leaf (prepruning)": min_samples_leaf}
 
-    # Random Forest regression
     def space_random_forest(trial):
         n_estimators = trial.suggest_int("n_estimators", 50, 200, step=50)
         max_depth = suggest_max_depth(trial, 2, 15)
@@ -792,7 +795,6 @@ def regression(X_train, y_train, X_test, y_test, title="dataset"):
         if np.any(np.isnan(rmses)):
             raise optuna.TrialPruned()
 
-        # Train with the whole train set and evaluate on test
         try:
             model = model.fit(X_train, y_train)
         except ValueError:
@@ -807,7 +809,6 @@ def regression(X_train, y_train, X_test, y_test, title="dataset"):
                   "test_metrics": {k: round(float(v), 3) for k, v in metrics.items()}}
         return float(np.mean(rmses)), result
 
-    # One Optuna study per model to minimize the cross validation RMSE
     results = []
     for name, space, n_trials in spaces:
         results += run_optuna_search(name, space, evaluate_trial, direction="minimize",
@@ -830,7 +831,6 @@ def regression(X_train, y_train, X_test, y_test, title="dataset"):
 
     return list(best.values())
 
-#Function that prints a list of results as a table (one row per model, one column per metric)
 def print_table(rows, columns):
     widths = [max(len(str(c)), *(len(str(r.get(c, ""))) for r in rows)) for c in columns]
     print("  ".join(str(c).ljust(w) for c, w in zip(columns, widths)))
@@ -839,16 +839,20 @@ def print_table(rows, columns):
         print("  ".join(str(r.get(c, "")).ljust(w) for c, w in zip(columns, widths)))
 
 
-#Regression application
 def data_regr(df):
+    print("\n" + "=" * 40 + " REGRESSION " + "=" * 40)
     # For every dataset the regression target feature will be index = 1
     y = df[:, 1]
     X = np.delete(df, 1, axis=1)   # every column except column 1
 
-    # We split the dataset into train and test
     X_train, X_test, y_train, y_test = train_test_split(
         X, y, test_size=0.2, random_state=42
     )
+
+    # Every reduction method depends on the scale of the features, so they are standardized before the
+    # reduction (mean 0 and standard deviation 1). The scaler is fit only on train
+    scaler = StandardScaler().fit(X_train)
+    X_train, X_test = scaler.transform(X_train), scaler.transform(X_test)
 
     reduced = reduce_all(X_train, y_train, X_test, y_test)
 
@@ -871,14 +875,12 @@ def data_regr(df):
         print(f"\nStatistical tests between models: {result['conclusion']}"
               + (f" -> {', '.join(result['different_pairs'])}" if result.get("different_pairs") else ""))
 
-        # Hyperparameters chosen by Optuna for every model
         print("\nBest hyperparameters (Optuna):")
         for r in results:
             print(f"   {r['model']}: {r['hyperparameters']}")
 
 #Functions for clustering
 
-#Hopkins statistic
 def hopkins_statistic(X, n_repeats=10, random_state=42):
     X = np.asarray(X, dtype=float)
     n, d = X.shape
@@ -966,7 +968,6 @@ def plot_clusters(title, results, X, y_true, folder="results"):
     plt.close(fig)
 
 
-#Function that applies clustering
 def clustering(X_train, y_train, X_test, y_test, title="dataset"):
     n_train = len(X_train)
     max_clusters = max(2, min(MAX_CLUSTERS, n_train - 1))
@@ -983,9 +984,6 @@ def clustering(X_train, y_train, X_test, y_test, title="dataset"):
     dist_low = max(float(np.percentile(kth_distance, 5)), 1e-6)
     dist_high = max(float(kth_distance.max()) * 3, dist_low * 10)
 
-    # Hyperparameter search space of each algorithm (Optuna, TPE sampler)
-
-    # k-means
     def space_kmeans(trial):
         n_clusters = trial.suggest_int("n_clusters", 2, max_clusters)
         init = trial.suggest_categorical("init", ["k-means++", "random"])
@@ -994,7 +992,6 @@ def clustering(X_train, y_train, X_test, y_test, title="dataset"):
         model = KMeans(n_clusters=n_clusters, init=init, n_init=n_init, max_iter=max_iter, random_state=42)
         return model, {"n_clusters": n_clusters, "init": init, "n_init": n_init, "max_iter": max_iter}
 
-    # BIRCH
     def space_birch(trial):
         n_clusters = trial.suggest_int("n_clusters", 2, max_clusters)
         threshold = trial.suggest_float("threshold", dist_low, dist_high, log=True)
@@ -1009,7 +1006,6 @@ def clustering(X_train, y_train, X_test, y_test, title="dataset"):
         min_samples = trial.suggest_int("min_samples", 3, 20)
         return DBSCANWithPredict(eps=eps, min_samples=min_samples), {"eps": round(eps, 5), "min_samples": min_samples}
 
-    # Gaussian Mixture
     def space_gaussian_mixture(trial):
         n_components = trial.suggest_int("n_components", 2, max_clusters)
         covariance_type = trial.suggest_categorical("covariance_type", ["full", "tied", "diag", "spherical"])
@@ -1054,7 +1050,6 @@ def clustering(X_train, y_train, X_test, y_test, title="dataset"):
                   "labels_train": labels_train}
         return score, result
 
-    # One Optuna study per algorithm
     results = []
     for name, space in spaces:
         results += run_optuna_search(name, space, evaluate_trial, direction=direction,
@@ -1079,20 +1074,18 @@ def clustering(X_train, y_train, X_test, y_test, title="dataset"):
               else r["objective_score"] < best[r["model"]]["objective_score"]):
             best[r["model"]] = r
 
-    # Visualization of the clusters of the best configuration of every algorithm
     plot_clusters(title, list(best.values()), X_train, y_train)
 
     return list(best.values())
 
 
-#Clustering application
 def data_clust(df):
+    print("\n" + "=" * 40 + " CLUSTERING " + "=" * 40)
     # For every dataset the clustering target feature (the real classes) will be index = 2.
     # NOT used to cluster, only used to split the data and for the external evaluation
     y = df[:, 2]
     X = np.delete(df, 2, axis=1).astype(float) # every column except column 2
 
-    # We split the dataset into train and test, stratified when possible
     _, counts = np.unique(y, return_counts=True)
     X_train, X_test, y_train, y_test = train_test_split(
         X, y, test_size=0.2, random_state=42, stratify=y if counts.min() >= 2 else None
@@ -1148,7 +1141,6 @@ def data_clust(df):
                 rows.append(row)
             print_table(rows, ["model"] + external_names)
 
-        # Hyperparameters chosen by Optuna for every algorithm
         print("\nBest hyperparameters (Optuna):")
         for r in results:
             print(f"   {r['model']}: {r['hyperparameters']}")
