@@ -32,6 +32,13 @@ LAMBDA_REG = 1e-3
 MAX_QUBITS_SIM = 10          # el simulador estadovector crece como 2^n
 MAX_MUESTRAS = 200           # N máximo por dataset (los cálculos son O(N^3))
 SEMILLA = 42
+# Umbrales del clasificador de calidad (heurísticos, basados en Huang et al. 2021; calíbralos con tus datos)
+UMBRAL_DELTA_LIN = 0.05      # por debajo, un modelo lineal ya iguala al Random Forest
+UMBRAL_G_REL = 0.5           # g_CQ* / sqrt(N)
+UMBRAL_S_RATIO = 1.0         # s_C_min / s_Q
+UMBRAL_DEFF_MIN = 0.02       # d_eff / N mínimo
+UMBRAL_DEFF_MAX = 0.90       # d_eff / N máximo
+UMBRAL_ALINEACION = 0.10     # A_c_Q (criterio informativo)
  
 # ==============================================================================
 # 0. ESQUEMA FINAL DEL CSV (todas las filas tienen TODAS estas columnas)
@@ -54,7 +61,10 @@ COLUMNAS_FINALES: List[str] = [
     "n_qubits_simulados", "kernel_source",
     # --- trazabilidad de valores imputados/derivados
     "circuit_depth_imputed", "advantage_derived",
+    # --- clasificación de calidad del dataset para ventaja cuántica (calculada)
+    "dataset_quality", "quality_score", "quality_failed",
 ]
+
  
  
 # ==============================================================================
@@ -667,6 +677,35 @@ def _valor_valido(v: Any) -> bool:
     if isinstance(v, str):
         return v.strip() != ""
     return True
+
+# clasificador para saber si un dataset es bueno o malo
+def clasificar_calidad_dataset(fila: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Clasifica si (dataset + kernel de ESTE experimento) es 'bueno' o 'malo' para buscar ventaja cuántica.
+      NECESARIOS (los 4 deben cumplirse para ser 'bueno'):
+        no_lineal, g_grande, q_mas_simple, sin_degenerar
+      INFORMATIVO (suma al score, no elimina):
+        alineado
+    """
+    claves = ("delta_linearity", "g_CQ_star", "s_Q", "s_C_min", "d_eff_Q", "A_c_Q", "n_samples")
+    if not all(_valor_valido(fila.get(k)) for k in claves):
+        return {"dataset_quality": "indeterminado", "quality_score": 0.0, "quality_failed": "metricas_no_disponibles"}
+
+    N = max(1.0, float(fila["n_samples"]))
+    criterios = {
+        "no_lineal": float(fila["delta_linearity"]) >= UMBRAL_DELTA_LIN,
+        "g_grande": float(fila["g_CQ_star"]) / math.sqrt(N) >= UMBRAL_G_REL,
+        "q_mas_simple": float(fila["s_C_min"]) / max(float(fila["s_Q"]), 1e-12) >= UMBRAL_S_RATIO,
+        "sin_degenerar": UMBRAL_DEFF_MIN <= float(fila["d_eff_Q"]) / N <= UMBRAL_DEFF_MAX,
+        "alineado": float(fila["A_c_Q"]) >= UMBRAL_ALINEACION,
+    }
+    necesarios = ("no_lineal", "g_grande", "q_mas_simple", "sin_degenerar")
+    fallidos = [k for k, ok in criterios.items() if not ok]
+    return {
+        "dataset_quality": "bueno" if all(criterios[k] for k in necesarios) else "malo",
+        "quality_score": round(sum(criterios.values()) / len(criterios), 3),
+        "quality_failed": ",".join(fallidos) if fallidos else "ninguno",
+    }
  
  
 def completar_y_validar_fila(fila: Dict[str, Any]) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
@@ -698,6 +737,9 @@ def completar_y_validar_fila(fila: Dict[str, Any]) -> Tuple[Optional[Dict[str, A
     for col in ("experiment_label", "quantum_model", "classical_baseline", "encoding_type", "metric_name"):
         if not _valor_valido(fila.get(col)):
             fila[col] = "unspecified"
+
+    fila.update(clasificar_calidad_dataset(fila))      # dataset_quality / quality_score / quality_failed
+    faltan = [c for c in COLUMNAS_FINALES if not _valor_valido(fila.get(c))]
 
     faltan = [c for c in COLUMNAS_FINALES if not _valor_valido(fila.get(c))]
     if faltan:
@@ -811,7 +853,24 @@ def guardar_filas_en_csv(
     os.replace(tmp, destino)
     logger.info("Guardadas %d filas nuevas en '%s' (total: %d).", len(df_new), output_csv_path, len(df))
  
- 
+
+def resumen_calidad_por_dataset(csv_path: str) -> pd.DataFrame:
+    """Agrega las filas del CSV por dataset: % de experimentos 'bueno' y veredicto global (>= 50% -> 'bueno')."""
+    df = pd.read_csv(csv_path)
+    if df.empty or "dataset_quality" not in df.columns:
+        return pd.DataFrame()
+    df = df[df["dataset_quality"].isin(["bueno", "malo"])]
+    if df.empty:
+        return pd.DataFrame()
+    res = (df.groupby("dataset_local_key")
+             .agg(n_experimentos=("dataset_quality", "size"),
+                  frac_bueno=("dataset_quality", lambda s: float((s == "bueno").mean())),
+                  quality_score_medio=("quality_score", "mean"))
+             .reset_index())
+    res["veredicto_dataset"] = np.where(res["frac_bueno"] >= 0.5, "bueno", "malo")
+    return res
+
+
 def _ruta_pendientes(output_csv_path: str) -> str:
     p = Path(output_csv_path)
     return str(p.with_name(p.stem + "_pendientes" + p.suffix))
@@ -946,4 +1005,10 @@ if __name__ == "__main__":
             "score_classical": 0.74, "score_quantum": 0.91, "quantum_advantage_reported": True,
         },
     )
+
+    # RESUMEN: calidad por dataset (bueno/malo para ventaja cuántica)
+    resumen = resumen_calidad_por_dataset(CSV_META_DATASET)
+    if not resumen.empty:
+        print("\n--- CALIDAD POR DATASET ---")
+        print(resumen.to_string(index=False))
  
