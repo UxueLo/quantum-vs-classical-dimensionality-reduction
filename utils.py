@@ -27,6 +27,39 @@ def print_table(rows, columns):
         print("  ".join(str(r.get(c, "")).ljust(w) for c, w in zip(columns, widths)))
 
 
+# Function that shows, for every reduction method, the CV score of its best model with every number of components.
+# With more than one number of components it also recommends the fixed one: the number with the best mean
+# score over all the reduction methods (only train data is used, the test set is not touched)
+# summary = [{"method", "n", "model", "score"}]
+def best_components_summary(summary, metric, higher_is_better, task):
+    methods = list(dict.fromkeys(s["method"] for s in summary))
+    n_values = sorted({s["n"] for s in summary})
+    rows = []
+    for method in methods:
+        entries = [s for s in summary if s["method"] == method]
+        best = max(entries, key=lambda s: s["score"] if higher_is_better else -s["score"])
+        row = {"method": method}
+        row.update({f"n={s['n']}": s["score"] for s in entries})
+        row.update({"best_n": best["n"], "best_model": best["model"], f"best_{metric}": best["score"]})
+        rows.append(row)
+
+    recommended = None
+    if len(n_values) > 1:
+        means = {n: float(np.mean([s["score"] for s in summary if s["n"] == n])) for n in n_values}
+        recommended = max(means, key=means.get) if higher_is_better else min(means, key=means.get)
+        mean_row = {"method": "MEAN", "best_n": recommended, f"best_{metric}": round(means[recommended], 3)}
+        mean_row.update({f"n={n}": round(m, 3) for n, m in means.items()})
+        rows.append(mean_row)
+
+    columns = ["method"] + [f"n={n}" for n in n_values] + ["best_n", "best_model", f"best_{metric}"]
+    print(f"\nScore of the best model of every reduction method and number of components ({metric}):")
+    print_table(rows, columns)
+    save_csv(rows, columns, f"{task}_best_components.csv")
+    if recommended is not None:
+        print(f"Recommended fixed number of components for {task}: {recommended} "
+              f"(best mean {metric} over all the reduction methods)")
+
+
 # Conditional search space for the maxi depth of a tree
 # Optuna decides if the depth is limited at all (None = unlimited) and, only in that case, which depth to use
 def suggest_max_depth(trial, low=2, high=20):

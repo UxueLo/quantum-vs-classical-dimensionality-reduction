@@ -7,8 +7,7 @@ from sklearn.gaussian_process.kernels import RBF, Matern, RationalQuadratic
 from sklearn.linear_model import (LinearRegression, Ridge, Lasso, ElasticNet, SGDRegressor,
                                   RANSACRegressor, TheilSenRegressor, HuberRegressor,
                                   QuantileRegressor)
-from sklearn.metrics import (mean_absolute_error, mean_absolute_percentage_error, mean_squared_error,
-                             mean_squared_log_error, r2_score)
+from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
 from sklearn.model_selection import train_test_split, cross_val_score, KFold
 from sklearn.neighbors import KNeighborsRegressor
 from sklearn.pipeline import make_pipeline
@@ -16,38 +15,22 @@ from sklearn.preprocessing import PolynomialFeatures, StandardScaler
 from sklearn.svm import SVR
 from sklearn.tree import DecisionTreeRegressor
 
-from config import N_TRIALS
-from utils import run_optuna_search, save_csv, print_table, statistical_tests, suggest_max_depth
+from config import N_TRIALS, SEARCH_COMPONENTS, N_COMPONENTS_LIST, N_COMPONENTS
+from utils import (run_optuna_search, save_csv, print_table, statistical_tests, suggest_max_depth,
+                   best_components_summary)
 from reduction import reduce_all
 
 
-# Function that computes all the regression metrics seen in class (04_a_regression, "Evaluating Regression Models")
-def evaluation_regression(y_test, y_pred, n_features):
+# Function that computes the regression metrics used in the paper (04_a_regression, "Evaluating Regression Models")
+# MSE (same ranking as RMSE), adjusted R2 (same ranking as R2 with a fixed number of components),
+# MAPE (unstable with targets close to 0) and MSLE (the target already has a logarithm) are not used
+def evaluation_regression(y_test, y_pred):
     y_test = np.asarray(y_test, dtype=float)
     y_pred = np.asarray(y_pred, dtype=float)
-    n = len(y_test)
-
-    mse = mean_squared_error(y_test, y_pred)
-    r2 = r2_score(y_test, y_pred) if n > 1 else np.nan
-
-    # MAPE: error as a percentage of the real value. It can't be used if a real value is 0
-    mape = mean_absolute_percentage_error(y_test, y_pred) if np.all(np.abs(y_test) > 1e-12) else np.nan
-
-    # MSLE: only defined when the real and predicted values are not negative
-    msle = mean_squared_log_error(y_test, y_pred) if (y_test.min() >= 0 and y_pred.min() >= 0) else np.nan
-
-    # Adjusted R2: penalizes the R2 when the model uses many features (n = samples, p = features)
-    p = n_features
-    adjusted_r2 = 1 - (1 - r2) * (n - 1) / (n - p - 1) if n - p - 1 > 0 else np.nan
-
     return {
         "mae": mean_absolute_error(y_test, y_pred),
-        "mape": mape,
-        "mse": mse,
-        "rmse": np.sqrt(mse),
-        "msle": msle,
-        "r2": r2,
-        "adjusted_r2": adjusted_r2,
+        "rmse": np.sqrt(mean_squared_error(y_test, y_pred)),
+        "r2": r2_score(y_test, y_pred) if len(y_test) > 1 else np.nan,
     }
 
 
@@ -161,7 +144,7 @@ def regression(X_train, y_train, X_test, y_test, title="dataset"):
         n_estimators = trial.suggest_int("n_estimators", 50, 200, step=50)
         max_depth = suggest_max_depth(trial, 2, 15)
         model = RandomForestRegressor(n_estimators=n_estimators, max_depth=max_depth,
-                                      random_state=42, n_jobs=-1)
+                                      random_state=42)
         return model, {"n_estimators": n_estimators, "max_depth": max_depth}
 
     # Support Vector Regression (SVR). gamma is not used by the linear kernel, degree only by poly
@@ -237,7 +220,7 @@ def regression(X_train, y_train, X_test, y_test, title="dataset"):
         except ValueError:
             raise optuna.TrialPruned()
         y_pred = model.predict(X_test)
-        metrics = evaluation_regression(y_test, y_pred, n_features=X_train.shape[1])
+        metrics = evaluation_regression(y_test, y_pred)
 
         result = {"hyperparameters": hyperparameters,
                   "cv_rmse": round(float(np.mean(rmses)), 3),
@@ -255,8 +238,7 @@ def regression(X_train, y_train, X_test, y_test, title="dataset"):
     # saved as a CSV in the "results" folder
     save_csv([{"model": r["model"], "hyperparameters": r["hyperparameters"], "cv_rmse": r["cv_rmse"],
                "cv_rmse_std": r["cv_rmse_std"], **r["test_metrics"]} for r in results],
-             ["model", "hyperparameters", "cv_rmse", "cv_rmse_std", "mae", "mape", "mse", "rmse", "msle",
-              "r2", "adjusted_r2"],
+             ["model", "hyperparameters", "cv_rmse", "cv_rmse_std", "mae", "rmse", "r2"],
              f"regression_all_configs_{title}.csv")
 
     # Best hyperparameter configuration of each model according to the cross validation
@@ -284,13 +266,21 @@ def data_regr(df):
     scaler = StandardScaler().fit(X_train)
     X_train, X_test = scaler.transform(X_train), scaler.transform(X_test)
 
-    reduced = reduce_all(X_train, y_train, X_test, y_test)
+    # Search: every number of components of N_COMPONENTS_LIST. Final run: the fixed number of config.py
+    n_values = N_COMPONENTS_LIST if SEARCH_COMPONENTS else [N_COMPONENTS["regression"]]
+    reduced = reduce_all(X_train, y_train, X_test, y_test, n_values)
 
-    metric_names = ["mae", "mape", "mse", "rmse", "msle", "r2", "adjusted_r2"]
+    metric_names = ["mae", "rmse", "r2"]
 
+    summary = []
     for name, (Xtr, ytr, Xte, yte) in reduced.items():
         print(f"\n########## {name} ##########")
         results = regression(Xtr, ytr, Xte, yte, title=name)
+
+        # Best model of this reduction and number of components (lowest CV error), for the final summary
+        best = min(results, key=lambda r: r["cv_rmse"])
+        method, n = name.rsplit("_n", 1)
+        summary.append({"method": method, "n": int(n), "model": best["model"], "score": best["cv_rmse"]})
 
         # Table: best configuration of every model and the value of every metric on the test set
         rows = []
@@ -308,3 +298,5 @@ def data_regr(df):
         print("\nBest hyperparameters (Optuna):")
         for r in results:
             print(f"   {r['model']}: {r['hyperparameters']}")
+
+    best_components_summary(summary, "cv_rmse", False, "regression")

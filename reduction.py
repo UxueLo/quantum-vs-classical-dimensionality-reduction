@@ -19,7 +19,6 @@ except ImportError: # older Qiskit versions
         return ZZFeatureMap(feature_dimension, reps=reps, entanglement=entanglement)
 
 #Configuration for quantum kernel
-N_COMPONENTS = 4 # dimensions after the reduction (same for every method)
 MAX_QUBITS = 10 # 1 qubit per feature; with more features a linear PCA goes first
 QK_REPS = 2 # repetitions of the ZZ feature map
 QK_ENTANGLEMENT = "linear" # entanglement of the ZZ feature map
@@ -37,8 +36,9 @@ def fidelity_kernel(states_a, states_b):
     return np.abs(states_a.conj() @ states_b.T) ** 2
 
 
-#Function that applies the quantum kernel PCA, everythingfit only ontrain set
-def quantum_kernel_pca(circuit, X_train, X_test, n_components):
+#Function that computes the quantum kernel of the train and test sets, everything fit only on train set
+#The bandwidth with the largest variance of the kernel values outside the diagonal is chosen
+def quantum_kernels(circuit, X_train, X_test):
     best = None
     for bandwidth in QK_BANDWIDTHS:
         scaler = MinMaxScaler(feature_range=(0.0, bandwidth * np.pi)).fit(X_train)
@@ -52,45 +52,34 @@ def quantum_kernel_pca(circuit, X_train, X_test, n_components):
     # The test set can fall outside the range seen in train so it is clipped to the valid angles
     X_test_scaled = np.clip(scaler.transform(X_test), 0.0, bandwidth * np.pi)
     K_test = fidelity_kernel(quantum_statevectors(circuit, X_test_scaled), states_train)
-
-    kpca = KernelPCA(n_components=n_components, kernel="precomputed")
-    return kpca.fit_transform(K_train), kpca.transform(K_test), bandwidth
+    return K_train, K_test, bandwidth
 
 
-def reduce_all(X_train, y_train, X_test, y_test):
+# Function that applies every reduction method with every number of components of n_values
+# Returns a dictionary {"PCA_n4": (X_train, y_train, X_test, y_test), ...}
+def reduce_all(X_train, y_train, X_test, y_test, n_values):
+    # Only the numbers of components smaller than the number of features really reduce the data
+    n_features = X_train.shape[1]
+    n_values = [n for n in n_values if n < n_features] or [max(1, n_features - 1)]
+    print(f"Numbers of components: {n_values} ({n_features} features)")
 
-    n_components = N_COMPONENTS
-
-    # PCA (linear), fit only on train
-    pca = PCA(n_components=n_components)
-    X_train_linear_pca = pca.fit_transform(X_train)
-    X_test_linear_pca = pca.transform(X_test)
-
-    # KernelPCA (classical, rbf kernel), fit only on train
-    # Gamma chosen with the same criterion as the bandwidth of the quantum kernel 
+    # KernelPCA (classical, rbf kernel)
+    # Gamma chosen with the same criterion as the bandwidth of the quantum kernel
     #  = the largest variance of the kernel values outside the diagonal
     # classical and quantum kernels compared under the same conditions
-    gamma_base = 1.0 / (X_train.shape[1] * X_train.var())
+    gamma_base = 1.0 / (n_features * X_train.var())
     best_gamma, best_spread = None, -1.0
     for factor in KPCA_GAMMA_FACTORS:
         K = rbf_kernel(X_train, gamma=factor * gamma_base)
         spread = K[~np.eye(len(K), dtype=bool)].var()
         if spread > best_spread:
             best_gamma, best_spread = factor * gamma_base, spread
-    kpca = KernelPCA(n_components=n_components, kernel="rbf", gamma=best_gamma)
-    X_train_pca = kpca.fit_transform(X_train)
-    X_test_pca = kpca.transform(X_test)
     print(f"KernelPCA: gamma = {best_gamma:.4g}")
-
-    # UMAP, random_state hyperparameter makes result reproducible between runs
-    reducer = umap.UMAP(n_components=n_components, random_state=42)
-    X_train_umap = reducer.fit_transform(X_train)
-    X_test_umap = reducer.transform(X_test)
 
     # The quantum circuits use 1 qubit per feature if there are more features than MAX_QUBITS
     # too many qubits to simulate ! ->  a linear PCA is fit only on train to reduce them first
     X_q_train, X_q_test = X_train, X_test
-    if X_train.shape[1] > MAX_QUBITS:
+    if n_features > MAX_QUBITS:
         pre_reducer = PCA(n_components=MAX_QUBITS).fit(X_train)
         X_q_train, X_q_test = pre_reducer.transform(X_train), pre_reducer.transform(X_test)
     n_qubits = X_q_train.shape[1]
@@ -104,15 +93,32 @@ def reduce_all(X_train, y_train, X_test, y_test):
     # Quantum feature map 2: ZZ feature map (Hadamards + phases + entangling ZZ interactions)
     zz_circuit = zz_feature_map(n_qubits, reps=QK_REPS, entanglement=QK_ENTANGLEMENT)
 
-    X_train_angle, X_test_angle, bw_angle = quantum_kernel_pca(angle_circuit, X_q_train, X_q_test, n_components)
-    X_train_zz, X_test_zz, bw_zz = quantum_kernel_pca(zz_circuit, X_q_train, X_q_test, n_components)
-    print(f"Quantum kernel PCA: {n_qubits} qubits, {X_train.shape[1]} features -> {n_components} components "
-          f"(bandwidth: angle={bw_angle}, ZZ={bw_zz})")
+    # The quantum kernels don't depend on the number of components, so they are computed only once
+    K_angle_train, K_angle_test, bw_angle = quantum_kernels(angle_circuit, X_q_train, X_q_test)
+    K_zz_train, K_zz_test, bw_zz = quantum_kernels(zz_circuit, X_q_train, X_q_test)
+    print(f"Quantum kernels: {n_qubits} qubits, {n_features} features (bandwidth: angle={bw_angle}, ZZ={bw_zz})")
 
-    return {
-        "PCA": (X_train_linear_pca, y_train, X_test_linear_pca, y_test),
-        "KernelPCA": (X_train_pca, y_train, X_test_pca, y_test),
-        "UMAP": (X_train_umap, y_train, X_test_umap, y_test),
-        "QKPCA_ANGLE": (X_train_angle, y_train, X_test_angle, y_test),
-        "QKPCA_ZZ": (X_train_zz, y_train, X_test_zz, y_test),
-    }
+    # Every reduction method with every number of components, everything fit only on train
+    reduced = {}
+    for n in n_values:
+        # PCA (linear)
+        pca = PCA(n_components=n)
+        reduced[f"PCA_n{n}"] = (pca.fit_transform(X_train), y_train, pca.transform(X_test), y_test)
+
+        # KernelPCA (classical, rbf kernel)
+        kpca = KernelPCA(n_components=n, kernel="rbf", gamma=best_gamma)
+        reduced[f"KernelPCA_n{n}"] = (kpca.fit_transform(X_train), y_train, kpca.transform(X_test), y_test)
+
+        # UMAP, random_state hyperparameter makes result reproducible between runs
+        reducer = umap.UMAP(n_components=n, random_state=42)
+        reduced[f"UMAP_n{n}"] = (reducer.fit_transform(X_train), y_train, reducer.transform(X_test), y_test)
+
+        # Quantum kernel PCA: KernelPCA applied to the quantum kernels
+        kpca_angle = KernelPCA(n_components=n, kernel="precomputed")
+        reduced[f"QKPCA_ANGLE_n{n}"] = (kpca_angle.fit_transform(K_angle_train), y_train,
+                                        kpca_angle.transform(K_angle_test), y_test)
+        kpca_zz = KernelPCA(n_components=n, kernel="precomputed")
+        reduced[f"QKPCA_ZZ_n{n}"] = (kpca_zz.fit_transform(K_zz_train), y_train,
+                                     kpca_zz.transform(K_zz_test), y_test)
+
+    return reduced
