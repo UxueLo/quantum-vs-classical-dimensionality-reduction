@@ -18,8 +18,9 @@ from sklearn.preprocessing import StandardScaler, label_binarize
 from sklearn.svm import SVC
 from sklearn.tree import DecisionTreeClassifier, plot_tree
 
-from config import N_TRIALS
-from utils import run_optuna_search, save_csv, print_table, statistical_tests, suggest_max_depth
+from config import N_TRIALS, SEARCH_COMPONENTS, N_COMPONENTS_LIST, N_COMPONENTS
+from utils import (run_optuna_search, save_csv, print_table, statistical_tests, suggest_max_depth,
+                   best_components_summary)
 from reduction import reduce_all
 
 
@@ -312,14 +313,22 @@ def data_class(df):
     scaler = StandardScaler().fit(X_train)
     X_train, X_test = scaler.transform(X_train), scaler.transform(X_test)
 
-    reduced = reduce_all(X_train, y_train, X_test, y_test)
+    # Search: every number of components of N_COMPONENTS_LIST. Final run: the fixed number of config.py
+    n_values = N_COMPONENTS_LIST if SEARCH_COMPONENTS else [N_COMPONENTS["classification"]]
+    reduced = reduce_all(X_train, y_train, X_test, y_test, n_values)
 
     metric_names = ["accuracy", "error_rate", "sensitivity", "specificity", "g_mean", "precision",
                     "recall", "f1", "f1_micro", "f1_weighted", "f0.5", "f2", "mcc", "roc_auc", "pr_auc"]
 
+    summary = []
     for name, (Xtr, ytr, Xte, yte) in reduced.items():
         print(f"\n########## {name} ##########")
         results = classification(Xtr, ytr, Xte, yte, title=name)
+
+        # Best model of this reduction and number of components (highest CV accuracy), for the final summary
+        best = max(results, key=lambda r: r["cv_accuracy"])
+        method, n = name.rsplit("_n", 1)
+        summary.append({"method": method, "n": int(n), "model": best["model"], "score": best["cv_accuracy"]})
 
         # Table: best configuration of every model and the value of every metric on the test set
         rows = []
@@ -343,3 +352,5 @@ def data_class(df):
         print("\nBest hyperparameters (Optuna) and confusion matrix:")
         for r in results:
             print(f"   {r['model']}: {r['hyperparameters']}  confusion_matrix={r['test_metrics']['confusion_matrix']}")
+
+    best_components_summary(summary, "cv_accuracy", True, "classification")

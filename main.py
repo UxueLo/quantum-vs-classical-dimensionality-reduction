@@ -4,14 +4,6 @@ warnings.filterwarnings("ignore")
 import logging
 
 import numpy as np
-from sklearn.datasets import load_iris, load_diabetes, load_wine
-
-import warnings
-warnings.filterwarnings("ignore")
-
-import logging
-
-import numpy as np
 
 from classification import data_class
 from regression import data_regr
