@@ -199,7 +199,7 @@ def clustering(X_train, y_train, X_test, y_test, title="dataset"):
     # Table with every configuration tried, one row per Optuna trial, saved as a CSV in the "results" folder
     metric_columns = ["n_clusters", "noise_fraction", "silhouette", "calinski_harabasz", "davies_bouldin",
                       "ari", "ami", "homogeneity", "completeness"]
-        save_csv([{"model": r["model"], "hyperparameters": r["hyperparameters"], "train_time_s": r["train_time_s"],
+    save_csv([{"model": r["model"], "hyperparameters": r["hyperparameters"], "train_time_s": r["train_time_s"],
                **{f"train_{k}": v for k, v in r["train_metrics"].items()},
                **{f"test_{k}": v for k, v in r["test_metrics"].items()}} for r in results],
              ["model", "hyperparameters", "train_time_s"]
