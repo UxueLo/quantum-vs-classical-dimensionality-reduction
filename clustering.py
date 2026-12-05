@@ -199,3 +199,104 @@ def clustering(X_train, y_train, X_test, y_test, title="dataset"):
     # Table with every configuration tried, one row per Optuna trial, saved as a CSV in the "results" folder
     metric_columns = ["n_clusters", "noise_fraction", "silhouette", "calinski_harabasz", "davies_bouldin",
                       "ari", "ami", "homogeneity", "completeness"]
+        save_csv([{"model": r["model"], "hyperparameters": r["hyperparameters"], "train_time_s": r["train_time_s"],
+               **{f"train_{k}": v for k, v in r["train_metrics"].items()},
+               **{f"test_{k}": v for k, v in r["test_metrics"].items()}} for r in results],
+             ["model", "hyperparameters", "train_time_s"]
+             + [f"train_{m}" for m in metric_columns] + [f"test_{m}" for m in metric_columns],
+             f"clustering_all_configs_{title}.csv")
+
+    # Best configuration of each algorithm according to the optimized internal metric
+    best = {}
+    for r in results:
+        if r["model"] not in best:
+            best[r["model"]] = r
+        elif (r["objective_score"] > best[r["model"]]["objective_score"] if direction == "maximize"
+              else r["objective_score"] < best[r["model"]]["objective_score"]):
+            best[r["model"]] = r
+
+    plot_clusters(title, list(best.values()), X_train, y_train)
+
+    return list(best.values())
+
+
+def data_clust(df):
+    print("\n" + "=" * 40 + " CLUSTERING " + "=" * 40)
+    # For every dataset the clustering target feature (the real classes) will be index = 2.
+    # NOT used to cluster, only used to split the data and for the external evaluation
+    y = df[:, 2]
+    X = np.delete(df, 2, axis=1).astype(float)  # every column except column 2
+
+    _, counts = np.unique(y, return_counts=True)
+    X_train, X_test, y_train, y_test = train_test_split(
+        X, y, test_size=0.2, random_state=42, stratify=y if counts.min() >= 2 else None
+    )
+
+    # The clustering algorithms and the Hopkins statistic are based on distances, so the features are
+    # standardized before the reduction
+    scaler = StandardScaler().fit(X_train)
+    X_train, X_test = scaler.transform(X_train), scaler.transform(X_test)
+
+    # Search: every number of components of N_COMPONENTS_LIST. Final run: the fixed number of config.py
+    n_values = N_COMPONENTS_LIST if SEARCH_COMPONENTS else [N_COMPONENTS["clustering"]]
+    reduced = reduce_all(X_train, y_train, X_test, y_test, n_values)
+
+    internal_names = ["silhouette", "calinski_harabasz", "davies_bouldin"]
+    external_names = ["ari", "ami", "homogeneity", "completeness"]
+
+    summary = []
+    for name, (Xtr, ytr, Xte, yte) in reduced.items():
+        print(f"\n########## {name} ##########")
+
+        # Cluster tendency, is there any cluster structure in this reduced dataset before clustering it
+        hopkins = hopkins_statistic(Xtr)
+        tendency = ("strong cluster tendency" if hopkins > 0.75
+                    else "no cluster tendency (uniform data)" if hopkins <= 0.5 else "weak cluster tendency")
+        print(f"Hopkins statistic (train set): {round(hopkins, 3)} -> {tendency}")
+
+        results = clustering(Xtr, ytr, Xte, yte, title=name)
+        if not results:
+            print("No valid clustering configuration was found")
+            continue
+
+        # Best algorithm of this reduction and number of components (optimized internal metric), for the final summary
+        higher_is_better = CLUSTERING_OBJECTIVE != "davies_bouldin"
+        scores = [r["train_metrics"][CLUSTERING_OBJECTIVE] for r in results]
+        best = results[int(np.argmax(scores) if higher_is_better else np.argmin(scores))]
+        method, n = name.rsplit("_n", 1)
+        summary.append({"method": method, "n": int(n), "model": best["model"],
+                        "score": best["train_metrics"][CLUSTERING_OBJECTIVE]})
+
+        # Internal evaluation
+        # Silhouette and Calinski-Harabasz: higher is better.
+        # Davies-Bouldin: lower is better
+        # The test metrics use the clusters predicted for the test set
+        print(f"\nInternal evaluation (the optimized metric is {CLUSTERING_OBJECTIVE}):")
+        rows = []
+        for r in results:
+            row = {"model": r["model"], "n_clusters": r["train_metrics"]["n_clusters"],
+                   "noise_fraction": r["train_metrics"]["noise_fraction"]}
+            row.update({f"{m}_train": r["train_metrics"][m] for m in internal_names})
+            row.update({f"{m}_test": r["test_metrics"][m] for m in internal_names})
+            rows.append(row)
+        print_table(rows, ["model", "n_clusters", "noise_fraction"] + [f"{m}_train" for m in internal_names]
+                    + [f"{m}_test" for m in internal_names])
+
+        # External evaluation
+        # compares the clusters with the real labels, clustering is still unsupervised
+        for split, key in [("train", "train_metrics"), ("test", "test_metrics")]:
+            print(f"\nExternal evaluation ({split} set):")
+            rows = []
+            for r in results:
+                row = {"model": r["model"]}
+                row.update({m: r[key][m] for m in external_names})
+                rows.append(row)
+            print_table(rows, ["model"] + external_names)
+
+        print("\nBest hyperparameters (Optuna):")
+        for r in results:
+            print(f"   {r['model']}: {r['hyperparameters']}")
+
+    if summary:
+        best_components_summary(summary, f"{CLUSTERING_OBJECTIVE}_train", CLUSTERING_OBJECTIVE != "davies_bouldin",
+                                "clustering")
