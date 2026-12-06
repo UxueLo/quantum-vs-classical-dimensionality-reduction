@@ -9,8 +9,7 @@ from scipy.stats import f_oneway, tukey_hsd, kruskal, shapiro, levene
 from config import OPTUNA_SEED, SAVE_OPTUNA_PLOTS
 
 optuna.logging.set_verbosity(optuna.logging.WARNING)  # one line per trial would flood the console
-from utils import (run_optuna_search, save_csv, print_table, statistical_tests, suggest_max_depth,
-                   best_components_summary, reduction_tests)
+
 
 def save_csv(rows, columns, filename, folder="results"):
     os.makedirs(folder, exist_ok=True)

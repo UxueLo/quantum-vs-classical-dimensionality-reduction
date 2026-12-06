@@ -17,7 +17,7 @@ from sklearn.tree import DecisionTreeRegressor
 
 from config import N_TRIALS, SEARCH_COMPONENTS, N_COMPONENTS_LIST, N_COMPONENTS
 from utils import (run_optuna_search, save_csv, print_table, statistical_tests, suggest_max_depth,
-                   best_components_summary)
+                   best_components_summary, reduction_tests)
 from reduction import reduce_all
 
 
