@@ -9,7 +9,8 @@ from scipy.stats import f_oneway, tukey_hsd, kruskal, shapiro, levene
 from config import OPTUNA_SEED, SAVE_OPTUNA_PLOTS
 
 optuna.logging.set_verbosity(optuna.logging.WARNING)  # one line per trial would flood the console
-
+from utils import (run_optuna_search, save_csv, print_table, statistical_tests, suggest_max_depth,
+                   best_components_summary, reduction_tests)
 
 def save_csv(rows, columns, filename, folder="results"):
     os.makedirs(folder, exist_ok=True)
@@ -59,6 +60,22 @@ def best_components_summary(summary, metric, higher_is_better, task):
         print(f"Recommended fixed number of components for {task}: {recommended} "
               f"(best mean {metric} over all the reduction methods)")
 
+# Function that checks if the differences between the reduction methods are statistically significant.
+# For every reduction method it uses the CV scores of its best model (every method uses the same folds)
+# summary = [{"method", "n", "model", "score", "cv_scores"}]
+def reduction_tests(summary, metric, task):
+    rows = [{"method": f"{s['method']}_n{s['n']}", "best_model": s["model"],
+             f"mean_{metric}": round(float(np.mean(s["cv_scores"])), 3),
+             f"std_{metric}": round(float(np.std(s["cv_scores"])), 3)} for s in summary]
+    columns = ["method", "best_model", f"mean_{metric}", f"std_{metric}"]
+    print(f"\n{metric} of the best model of every reduction method (mean and standard deviation of the folds):")
+    print_table(rows, columns)
+    save_csv(rows, columns, f"{task}_reduction_tests.csv")
+
+    result = statistical_tests({f"{s['method']}_n{s['n']}": s["cv_scores"] for s in summary})
+    test = f" ({result['test']}, p={result['p_value']})" if result.get("test") else ""
+    print(f"Statistical tests between reduction methods{test}: {result['conclusion']}"
+          + (f" -> {', '.join(result['different_pairs'])}" if result.get("different_pairs") else ""))
 
 # Conditional search space for the maxi depth of a tree
 # Optuna decides if the depth is limited at all (None = unlimited) and, only in that case, which depth to use

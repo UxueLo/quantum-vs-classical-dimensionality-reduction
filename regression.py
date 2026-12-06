@@ -280,7 +280,8 @@ def data_regr(df):
         # Best model of this reduction and number of components (lowest CV error), for the final summary
         best = min(results, key=lambda r: r["cv_rmse"])
         method, n = name.rsplit("_n", 1)
-        summary.append({"method": method, "n": int(n), "model": best["model"], "score": best["cv_rmse"]})
+        summary.append({"method": method, "n": int(n), "model": best["model"], "score": best["cv_rmse"],
+        "cv_scores": best["cv_scores"]})
 
         # Table: best configuration of every model and the value of every metric on the test set
         rows = []
@@ -300,3 +301,4 @@ def data_regr(df):
             print(f"   {r['model']}: {r['hyperparameters']}")
 
     best_components_summary(summary, "cv_rmse", False, "regression")
+    reduction_tests(summary, "cv_rmse", "regression")

@@ -17,7 +17,8 @@ from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler, label_binarize
 from sklearn.svm import SVC
 from sklearn.tree import DecisionTreeClassifier, plot_tree
-
+from utils import (run_optuna_search, save_csv, print_table, statistical_tests, suggest_max_depth,
+                   best_components_summary, reduction_tests)
 from config import N_TRIALS, SEARCH_COMPONENTS, N_COMPONENTS_LIST, N_COMPONENTS
 from utils import (run_optuna_search, save_csv, print_table, statistical_tests, suggest_max_depth,
                    best_components_summary)
@@ -328,8 +329,8 @@ def data_class(df):
         # Best model of this reduction and number of components (highest CV accuracy), for the final summary
         best = max(results, key=lambda r: r["cv_accuracy"])
         method, n = name.rsplit("_n", 1)
-        summary.append({"method": method, "n": int(n), "model": best["model"], "score": best["cv_accuracy"]})
-
+        summary.append({"method": method, "n": int(n), "model": best["model"], "score": best["cv_accuracy"],
+         "cv_scores": best["cv_scores"]})
         # Table: best configuration of every model and the value of every metric on the test set
         rows = []
         for r in results:
@@ -354,3 +355,4 @@ def data_class(df):
             print(f"   {r['model']}: {r['hyperparameters']}  confusion_matrix={r['test_metrics']['confusion_matrix']}")
 
     best_components_summary(summary, "cv_accuracy", True, "classification")
+    reduction_tests(summary, "cv_accuracy", "classification")
