@@ -19,14 +19,8 @@ from sklearn.decomposition import PCA
 from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor
 from sklearn.linear_model import LinearRegression, LogisticRegression
 from sklearn.metrics.pairwise import linear_kernel, polynomial_kernel, rbf_kernel
-from sklearn.metrics import accuracy_score, confusion_matrix, f1_score, matthews_corrcoef
-from sklearn.naive_bayes import GaussianNB
-from sklearn.svm import SVC
-from sklearn.tree import DecisionTreeClassifier
-from sklearn.model_selection import (KFold, StratifiedGroupKFold, StratifiedKFold, cross_val_predict,
-                                     cross_val_score, train_test_split)
+from sklearn.model_selection import KFold, StratifiedKFold, cross_val_score, train_test_split
 from sklearn.pipeline import make_pipeline
-from sklearn.impute import SimpleImputer
 from sklearn.preprocessing import LabelEncoder, MinMaxScaler, StandardScaler
 
 # The Gemini SDK and dotenv are imported lazily inside the functions that need them,
@@ -47,13 +41,6 @@ THRESHOLD_S_RATIO = 1.0      # s_C_min / s_Q
 THRESHOLD_DEFF_MIN = 0.02    # minimum d_eff / N
 THRESHOLD_DEFF_MAX = 0.90    # maximum d_eff / N
 THRESHOLD_ALIGNMENT = 0.10   # A_c_Q (informative criterion)
-
-# ML classifier (section 7b): predicts whether an experiment achieves quantum advantage
-CLASSIFIER_TARGET = "quantum_advantage_reported"
-CLASSIFIER_FEATURES: List[str] = [
-    "delta_linearity", "g_CQ_rel", "s_ratio", "d_eff_rel", "A_c_Q", "psi_huang", "eta_pca_k",
-    "n_samples", "n_features_original", "n_qubits", "circuit_depth",
-]
 
 # ==============================================================================
 # 0. FINAL CSV SCHEMA (every row has ALL of these columns)
@@ -920,127 +907,6 @@ def dataset_quality_summary(csv_path: str) -> pd.DataFrame:
     return res
 
 
-# ==============================================================================
-# 7b. MACHINE-LEARNING CLASSIFIER: good vs bad experiments for quantum advantage
-# ==============================================================================
-
-def build_classifier_features(df: pd.DataFrame) -> pd.DataFrame:
-    """Builds the feature matrix from the CSV columns (same quantities as the heuristic rules, but as numbers)."""
-    f = pd.DataFrame(index=df.index)
-    n = df["n_samples"].clip(lower=1).astype(float)
-    f["delta_linearity"] = df["delta_linearity"].astype(float)
-    f["g_CQ_rel"] = df["g_CQ_star"].astype(float) / np.sqrt(n)                       # g_CQ* / sqrt(N)
-    f["s_ratio"] = df["s_C_min"].astype(float) / df["s_Q"].astype(float).clip(lower=1e-12)   # s_C_min / s_Q
-    f["d_eff_rel"] = df["d_eff_Q"].astype(float) / n                                  # d_eff / N
-    for c in ("A_c_Q", "psi_huang", "eta_pca_k", "n_samples", "n_features_original", "n_qubits", "circuit_depth"):
-        f[c] = df[c].astype(float)
-    return f[CLASSIFIER_FEATURES].replace([np.inf, -np.inf], np.nan)
-
-
-def train_quality_classifier(
-    csv_path: str,
-    target: str = CLASSIFIER_TARGET,
-    cv: int = 10,
-    seed: int = SEED,
-    save_predictions: bool = True,
-) -> Optional[Dict[str, Any]]:
-    """
-    CLASSIFICATION (supervised, binary): predicts from the computed metrics whether an experiment
-    shows quantum advantage (target = quantum_advantage_reported: 1 = good, 0 = bad).
-
-    Models compared (all from the course): Decision Tree (CART, Gini, pre-pruned), Random Forest
-    (bagging + feature randomness), Gaussian Naive Bayes and SVM with RBF kernel.
-    Validation: stratified k-fold cross-validation (course recommends 10 folds) GROUPED BY PAPER
-    (source_file), so experiments of the same paper never appear in both train and test. Falls back to plain
-    stratified CV if there are fewer than 3 papers.
-    Metrics: accuracy, F1 and Matthews Correlation Coefficient (MCC, the course's metric for imbalanced classes);
-    the best model is the one with the highest MCC. Also reports the confusion matrix, Random Forest feature
-    importances and out-of-fold predictions (written to <csv>_classifier_predictions.csv).
-    """
-    df = pd.read_csv(csv_path)
-    needed = [c for c in ("n_samples", "delta_linearity", "g_CQ_star", "s_Q", "s_C_min", "d_eff_Q", "A_c_Q",
-                          "psi_huang", "eta_pca_k", "n_features_original", "n_qubits", "circuit_depth", target)
-              if c not in df.columns]
-    if needed:
-        logger.error("Classifier skipped: missing columns %s.", needed)
-        return None
-
-    df = df.dropna(subset=[target]).reset_index(drop=True)
-    X = build_classifier_features(df)
-    y = df[target].astype(str).str.lower().isin(["true", "1", "1.0"]).astype(int).to_numpy()
-
-    counts = np.bincount(y, minlength=2)
-    if len(df) < 10 or counts.min() < 2:
-        logger.warning("Classifier skipped: needs >= 10 rows and >= 2 per class (rows=%d, class counts=%s).",
-                       len(df), counts.tolist())
-        return None
-
-    groups = df["source_file"].astype(str).to_numpy() if "source_file" in df.columns else None
-    n_groups = len(set(groups)) if groups is not None else 0
-    if groups is not None and n_groups >= 3:
-        splitter = StratifiedGroupKFold(n_splits=min(cv, n_groups), shuffle=True, random_state=seed)
-        cv_kind = f"StratifiedGroupKFold({splitter.n_splits}) by paper"
-    else:
-        splitter = StratifiedKFold(n_splits=min(cv, int(counts.min())), shuffle=True, random_state=seed)
-        groups = None
-        cv_kind = f"StratifiedKFold({splitter.n_splits})"
-
-    models = {
-        "decision_tree_CART": make_pipeline(
-            SimpleImputer(strategy="median"),
-            DecisionTreeClassifier(criterion="gini", max_depth=4, min_samples_leaf=3,   # pre-pruning
-                                   class_weight="balanced", random_state=seed)),
-        "random_forest": make_pipeline(
-            SimpleImputer(strategy="median"),
-            RandomForestClassifier(n_estimators=300, class_weight="balanced", random_state=seed, n_jobs=-1)),
-        "gaussian_naive_bayes": make_pipeline(SimpleImputer(strategy="median"), GaussianNB()),
-        "svm_rbf": make_pipeline(
-            SimpleImputer(strategy="median"), StandardScaler(),
-            SVC(kernel="rbf", C=1.0, gamma="scale", class_weight="balanced")),
-    }
-
-    majority = int(np.argmax(counts))
-    maj_pred = np.full_like(y, majority)
-    results: Dict[str, Dict[str, float]] = {
-        "majority_baseline": {
-            "accuracy": float(accuracy_score(y, maj_pred)),
-            "f1": float(f1_score(y, maj_pred, zero_division=0)),
-            "mcc": float(matthews_corrcoef(y, maj_pred)),
-        }
-    }
-    oof: Dict[str, np.ndarray] = {}
-    for name, model in models.items():
-        pred = cross_val_predict(model, X, y, cv=splitter, groups=groups)
-        oof[name] = pred
-        results[name] = {
-            "accuracy": float(accuracy_score(y, pred)),
-            "f1": float(f1_score(y, pred, zero_division=0)),
-            "mcc": float(matthews_corrcoef(y, pred)),
-        }
-
-    best = max(models, key=lambda m: results[m]["mcc"])
-    final = models["random_forest"].fit(X, y)
-    importances = pd.Series(final[-1].feature_importances_, index=CLASSIFIER_FEATURES).sort_values(ascending=False)
-
-    print(f"\n--- QUALITY CLASSIFIER (target={target}, n={len(df)}, +class={int(counts[1])}, "
-          f"-class={int(counts[0])}, {cv_kind}) ---")
-    print(pd.DataFrame(results).T.round(3).to_string())
-    print(f"Best model (MCC): {best}")
-    print("Confusion matrix [rows=true 0/1, cols=pred 0/1]:\n", confusion_matrix(y, oof[best]))
-    print("Random Forest feature importances:\n", importances.round(3).to_string())
-
-    if save_predictions:
-        out = df[[c for c in ("experiment_id", "source_file", "dataset_local_key") if c in df.columns]].copy()
-        out["true_label"] = y
-        out["predicted_label"] = oof[best]
-        out["predicted_quality"] = np.where(oof[best] == 1, "good", "bad")
-        pred_path = Path(csv_path).with_name(Path(csv_path).stem + "_classifier_predictions.csv")
-        out.to_csv(pred_path, index=False, encoding="utf-8")
-        logger.info("Classifier predictions saved in '%s'.", pred_path)
-
-    return {"metrics": results, "best_model": best, "feature_importances": importances.to_dict(), "cv": cv_kind}
-
-
 def _pending_path(output_csv_path: str) -> str:
     p = Path(output_csv_path)
     return str(p.with_name(p.stem + "_pending" + p.suffix))
@@ -1161,15 +1027,10 @@ def run_pipeline(
 
     summary = dataset_quality_summary(output_csv)
     if not summary.empty:
-        print("\n--- QUALITY BY DATASET (rule-based) ---")
+        print("\n--- QUALITY BY DATASET ---")
         print(summary.to_string(index=False))
-
-    try:                                           # supervised ML classification good/bad
-        train_quality_classifier(output_csv)
-    except Exception as e:                         # never break the pipeline because of the classifier
-        logger.error("Quality classifier failed: %s: %s", type(e).__name__, e)
-
-    return summary if not summary.empty else None
+        return summary
+    return None
 
 
 def run_local_experiment_demo(output_csv: str) -> None:
