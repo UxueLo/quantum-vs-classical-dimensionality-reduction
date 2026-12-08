@@ -20,14 +20,12 @@ from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor
 from sklearn.linear_model import LinearRegression, LogisticRegression
 from sklearn.metrics.pairwise import linear_kernel, polynomial_kernel, rbf_kernel
 from sklearn.metrics import accuracy_score, confusion_matrix, f1_score, matthews_corrcoef
-from sklearn.naive_bayes import GaussianNB
-from sklearn.svm import SVC
-from sklearn.tree import DecisionTreeClassifier
 from sklearn.model_selection import (KFold, StratifiedGroupKFold, StratifiedKFold, cross_val_predict,
                                      cross_val_score, train_test_split)
 from sklearn.pipeline import make_pipeline
+from sklearn.compose import ColumnTransformer
 from sklearn.impute import SimpleImputer
-from sklearn.preprocessing import LabelEncoder, MinMaxScaler, StandardScaler
+from sklearn.preprocessing import LabelEncoder, OneHotEncoder, MinMaxScaler, StandardScaler
 
 # The Gemini SDK and dotenv are imported lazily inside the functions that need them,
 # so the rest of the module (and main.py) keeps working even if they are not installed.
@@ -48,12 +46,12 @@ THRESHOLD_DEFF_MIN = 0.02    # minimum d_eff / N
 THRESHOLD_DEFF_MAX = 0.90    # maximum d_eff / N
 THRESHOLD_ALIGNMENT = 0.10   # A_c_Q (informative criterion)
 
-# ML classifier (section 7b): predicts whether an experiment achieves quantum advantage
+# ML classifier (section 7b): Random Forest that predicts quantum advantage from PAPER-EXTRACTED fields only
 CLASSIFIER_TARGET = "quantum_advantage_reported"
-CLASSIFIER_FEATURES: List[str] = [
-    "delta_linearity", "g_CQ_rel", "s_ratio", "d_eff_rel", "A_c_Q", "psi_huang", "eta_pca_k",
-    "n_samples", "n_features_original", "n_qubits", "circuit_depth",
-]
+CLASSIFIER_NUMERIC: List[str] = ["n_qubits", "circuit_depth"]
+CLASSIFIER_BOOLEAN: List[str] = ["is_real_hardware", "kernel_concentration_observed"]
+CLASSIFIER_CATEGORICAL: List[str] = ["encoding_type", "quantum_model", "classical_baseline", "domain_type"]
+CLASSIFIER_FEATURES: List[str] = CLASSIFIER_NUMERIC + CLASSIFIER_BOOLEAN + CLASSIFIER_CATEGORICAL
 
 # ==============================================================================
 # 0. FINAL CSV SCHEMA (every row has ALL of these columns)
@@ -921,20 +919,19 @@ def dataset_quality_summary(csv_path: str) -> pd.DataFrame:
 
 
 # ==============================================================================
-# 7b. MACHINE-LEARNING CLASSIFIER: good vs bad experiments for quantum advantage
+# 7b. MACHINE-LEARNING CLASSIFIER (Random Forest): good vs bad experiments for quantum advantage
 # ==============================================================================
 
 def build_classifier_features(df: pd.DataFrame) -> pd.DataFrame:
-    """Builds the feature matrix from the CSV columns (same quantities as the heuristic rules, but as numbers)."""
+    """Feature matrix made ONLY of fields extracted from the paper (no scores -> no target leakage)."""
     f = pd.DataFrame(index=df.index)
-    n = df["n_samples"].clip(lower=1).astype(float)
-    f["delta_linearity"] = df["delta_linearity"].astype(float)
-    f["g_CQ_rel"] = df["g_CQ_star"].astype(float) / np.sqrt(n)                       # g_CQ* / sqrt(N)
-    f["s_ratio"] = df["s_C_min"].astype(float) / df["s_Q"].astype(float).clip(lower=1e-12)   # s_C_min / s_Q
-    f["d_eff_rel"] = df["d_eff_Q"].astype(float) / n                                  # d_eff / N
-    for c in ("A_c_Q", "psi_huang", "eta_pca_k", "n_samples", "n_features_original", "n_qubits", "circuit_depth"):
-        f[c] = df[c].astype(float)
-    return f[CLASSIFIER_FEATURES].replace([np.inf, -np.inf], np.nan)
+    for c in CLASSIFIER_NUMERIC:
+        f[c] = pd.to_numeric(df[c], errors="coerce")
+    for c in CLASSIFIER_BOOLEAN:
+        f[c] = df[c].astype(str).str.lower().isin(["true", "1", "1.0"]).astype(int)
+    for c in CLASSIFIER_CATEGORICAL:      # 'ZZFeatureMap', 'zz feature map' -> same category
+        f[c] = df[c].astype(str).str.lower().str.replace(r"[^a-z0-9]", "", regex=True).replace("", "unspecified")
+    return f[CLASSIFIER_FEATURES]
 
 
 def train_quality_classifier(
@@ -945,24 +942,20 @@ def train_quality_classifier(
     save_predictions: bool = True,
 ) -> Optional[Dict[str, Any]]:
     """
-    CLASSIFICATION (supervised, binary): predicts from the computed metrics whether an experiment
-    shows quantum advantage (target = quantum_advantage_reported: 1 = good, 0 = bad).
+    CLASSIFICATION with a single model: RANDOM FOREST (course unit "Decision Trees": bagging + feature randomness).
+    Predicts whether an experiment shows quantum advantage (target quantum_advantage_reported: 1 = good, 0 = bad)
+    from the configuration the paper reports: n_qubits, circuit_depth, is_real_hardware,
+    kernel_concentration_observed, encoding_type, quantum_model, classical_baseline and domain_type.
 
-    Models compared (all from the course): Decision Tree (CART, Gini, pre-pruned), Random Forest
-    (bagging + feature randomness), Gaussian Naive Bayes and SVM with RBF kernel.
-    Validation: stratified k-fold cross-validation (course recommends 10 folds) GROUPED BY PAPER
-    (source_file), so experiments of the same paper never appear in both train and test. Falls back to plain
-    stratified CV if there are fewer than 3 papers.
-    Metrics: accuracy, F1 and Matthews Correlation Coefficient (MCC, the course's metric for imbalanced classes);
-    the best model is the one with the highest MCC. Also reports the confusion matrix, Random Forest feature
-    importances and out-of-fold predictions (written to <csv>_classifier_predictions.csv).
+    Validation: stratified k-fold cross-validation (10 folds recommended in the course) GROUPED BY PAPER
+    (source_file), so experiments of the same paper are never in train and test at the same time.
+    Metrics: accuracy, F1 and MCC. Output: out-of-fold predictions (<csv>_classifier_predictions.csv) and
+    feature importances (summed per original variable).
     """
     df = pd.read_csv(csv_path)
-    needed = [c for c in ("n_samples", "delta_linearity", "g_CQ_star", "s_Q", "s_C_min", "d_eff_Q", "A_c_Q",
-                          "psi_huang", "eta_pca_k", "n_features_original", "n_qubits", "circuit_depth", target)
-              if c not in df.columns]
-    if needed:
-        logger.error("Classifier skipped: missing columns %s.", needed)
+    missing_cols = [c for c in CLASSIFIER_FEATURES + [target] if c not in df.columns]
+    if missing_cols:
+        logger.error("Classifier skipped: missing columns %s.", missing_cols)
         return None
 
     df = df.dropna(subset=[target]).reset_index(drop=True)
@@ -985,60 +978,54 @@ def train_quality_classifier(
         groups = None
         cv_kind = f"StratifiedKFold({splitter.n_splits})"
 
-    models = {
-        "decision_tree_CART": make_pipeline(
-            SimpleImputer(strategy="median"),
-            DecisionTreeClassifier(criterion="gini", max_depth=4, min_samples_leaf=3,   # pre-pruning
-                                   class_weight="balanced", random_state=seed)),
-        "random_forest": make_pipeline(
-            SimpleImputer(strategy="median"),
-            RandomForestClassifier(n_estimators=300, class_weight="balanced", random_state=seed, n_jobs=-1)),
-        "gaussian_naive_bayes": make_pipeline(SimpleImputer(strategy="median"), GaussianNB()),
-        "svm_rbf": make_pipeline(
-            SimpleImputer(strategy="median"), StandardScaler(),
-            SVC(kernel="rbf", C=1.0, gamma="scale", class_weight="balanced")),
+    preprocess = ColumnTransformer([
+        ("num", "passthrough", CLASSIFIER_NUMERIC + CLASSIFIER_BOOLEAN),
+        ("cat", OneHotEncoder(handle_unknown="infrequent_if_exist", min_frequency=2), CLASSIFIER_CATEGORICAL),
+    ])
+    model = make_pipeline(
+        preprocess,
+        RandomForestClassifier(
+            n_estimators=300,            # number of trees in the ensemble (bagging)
+            max_depth=5,                 # pre-pruning: limits each tree's depth
+            min_samples_leaf=2,          # pre-pruning: no leaf with fewer than 2 experiments
+            max_features="sqrt",         # feature randomness: each split sees a random subset of variables
+            class_weight="balanced",     # compensates good/bad imbalance
+            random_state=seed, n_jobs=-1),
+    )
+
+    pred = cross_val_predict(model, X, y, cv=splitter, groups=groups)
+    metrics = {
+        "accuracy": float(accuracy_score(y, pred)),
+        "f1": float(f1_score(y, pred, zero_division=0)),
+        "mcc": float(matthews_corrcoef(y, pred)),
     }
+    majority_acc = float(counts.max() / counts.sum())
 
-    majority = int(np.argmax(counts))
-    maj_pred = np.full_like(y, majority)
-    results: Dict[str, Dict[str, float]] = {
-        "majority_baseline": {
-            "accuracy": float(accuracy_score(y, maj_pred)),
-            "f1": float(f1_score(y, maj_pred, zero_division=0)),
-            "mcc": float(matthews_corrcoef(y, maj_pred)),
-        }
-    }
-    oof: Dict[str, np.ndarray] = {}
-    for name, model in models.items():
-        pred = cross_val_predict(model, X, y, cv=splitter, groups=groups)
-        oof[name] = pred
-        results[name] = {
-            "accuracy": float(accuracy_score(y, pred)),
-            "f1": float(f1_score(y, pred, zero_division=0)),
-            "mcc": float(matthews_corrcoef(y, pred)),
-        }
+    model.fit(X, y)
+    names = model[0].get_feature_names_out()
+    raw = pd.Series(model[-1].feature_importances_, index=names)
+    importances = {}
+    for col in CLASSIFIER_FEATURES:
+        importances[col] = float(raw[[n for n in names if n.startswith((f"num__{col}", f"cat__{col}_"))]].sum())
+    importances = pd.Series(importances).sort_values(ascending=False)
 
-    best = max(models, key=lambda m: results[m]["mcc"])
-    final = models["random_forest"].fit(X, y)
-    importances = pd.Series(final[-1].feature_importances_, index=CLASSIFIER_FEATURES).sort_values(ascending=False)
-
-    print(f"\n--- QUALITY CLASSIFIER (target={target}, n={len(df)}, +class={int(counts[1])}, "
+    print(f"\n--- QUALITY CLASSIFIER: Random Forest (target={target}, n={len(df)}, +class={int(counts[1])}, "
           f"-class={int(counts[0])}, {cv_kind}) ---")
-    print(pd.DataFrame(results).T.round(3).to_string())
-    print(f"Best model (MCC): {best}")
-    print("Confusion matrix [rows=true 0/1, cols=pred 0/1]:\n", confusion_matrix(y, oof[best]))
-    print("Random Forest feature importances:\n", importances.round(3).to_string())
+    print({k: round(v, 3) for k, v in metrics.items()}, f"| majority-class accuracy (reference): {majority_acc:.3f}")
+    print("Confusion matrix [rows=true 0/1, cols=pred 0/1]:\n", confusion_matrix(y, pred))
+    print("Feature importances:\n", importances.round(3).to_string())
 
     if save_predictions:
         out = df[[c for c in ("experiment_id", "source_file", "dataset_local_key") if c in df.columns]].copy()
         out["true_label"] = y
-        out["predicted_label"] = oof[best]
-        out["predicted_quality"] = np.where(oof[best] == 1, "good", "bad")
+        out["predicted_label"] = pred
+        out["predicted_quality"] = np.where(pred == 1, "good", "bad")
         pred_path = Path(csv_path).with_name(Path(csv_path).stem + "_classifier_predictions.csv")
         out.to_csv(pred_path, index=False, encoding="utf-8")
         logger.info("Classifier predictions saved in '%s'.", pred_path)
 
-    return {"metrics": results, "best_model": best, "feature_importances": importances.to_dict(), "cv": cv_kind}
+    return {"model": "RandomForestClassifier", "metrics": metrics, "majority_accuracy": majority_acc,
+            "feature_importances": importances.to_dict(), "cv": cv_kind}
 
 
 def _pending_path(output_csv_path: str) -> str:
